@@ -118,7 +118,13 @@ public class RemoteServerService extends Service {
         securityManager = new SecurityManager(this);
         tvController = new TvController(this);
         final TlsCertificateManager tlsMgr = TlsCertificateManager.getInstance();
-        final TlsCertificateManager.TlsInfo tlsInfo = tlsMgr.getOrGenerateTlsInfo(this, getLocalIpAddress());
+        TlsCertificateManager.TlsInfo tlsInfoTmp = null;
+        try {
+            tlsInfoTmp = tlsMgr.getOrGenerateTlsInfo(this, getLocalIpAddress());
+        } catch (IllegalStateException tlsEx) {
+            Log.e(TAG, "Avvio TLS differito (fail-closed, nessun bind plaintext su 8443): " + tlsEx.getMessage());
+        }
+        final TlsCertificateManager.TlsInfo tlsInfo = tlsInfoTmp;
         final String caFp = (tlsInfo != null) ? tlsInfo.caFingerprintSha256 : null;
 
         restApiRouter = new RestApiRouter(
@@ -127,6 +133,7 @@ public class RemoteServerService extends Service {
                 @Override public CommandResult executeCommand(String action) { return tvController.executeCommand(action); }
                 @Override public CommandResult injectText(String text) { return tvController.injectText(text); }
                 @Override public boolean isUInputReady() { return tvController.isUInputReady(); }
+                @Override public boolean isAccessibilityActive() { return AkaiAccessibilityService.getInstance() != null; }
             },
             new RestApiRouter.MemoryHandler() {
                 @Override public JSONArray getAllProcedures() { return AkaiMemoryEngine.getInstance(RemoteServerService.this).getAllProcedures(); }
@@ -180,6 +187,14 @@ public class RemoteServerService extends Service {
                 }
                 @Override public boolean previewVoice(String voice, String text) {
                     return it.akai.customremote.ai.AkaiSpeechEngine.getInstance(RemoteServerService.this).previewVoice(voice, text);
+                }
+                @Override public JSONObject getTtsConfig() {
+                    return it.akai.customremote.ai.AkaiSpeechEngine
+                            .getInstance(RemoteServerService.this).getVoiceConfiguration();
+                }
+                @Override public boolean saveTtsConfig(JSONObject settings) {
+                    return it.akai.customremote.ai.AkaiSpeechEngine
+                            .getInstance(RemoteServerService.this).configureVoice(settings);
                 }
                 @Override public JSONObject getSpeechStatus() {
                     it.akai.customremote.ai.AkaiSpeechEngine speech = it.akai.customremote.ai.AkaiSpeechEngine.getInstance(RemoteServerService.this);
@@ -254,17 +269,31 @@ public class RemoteServerService extends Service {
 
         startServers();
 
-        // Monitor wake from TV standby / screen on/off to maintain socket health and telemetry
+        // Monitor wake from TV standby / screen on/off and system clock NTP sync to maintain socket & TLS health
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_USER_PRESENT);
+        filter.addAction(Intent.ACTION_TIME_CHANGED);
+        filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         screenWakeReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 String action = (intent != null) ? intent.getAction() : "";
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                     LocalDiagnosticsManager.getInstance(context).onScreenStateChanged(false);
+                } else if (Intent.ACTION_TIME_CHANGED.equals(action) || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
+                    Log.i(TAG, "System time/timezone update received (" + action + "). Re-evaluating TLS renewal state...");
+                    TlsCertificateManager.getInstance().notifySystemTimeSynced();
+                    if (threadPool != null && !threadPool.isShutdown()) {
+                        threadPool.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                ensureServerRunning();
+                                reloadHttpsListener();
+                            }
+                        });
+                    }
                 } else {
                     LocalDiagnosticsManager.getInstance(context).onScreenStateChanged(true);
                     ensureServerRunning();
@@ -403,6 +432,9 @@ public class RemoteServerService extends Service {
                 Log.i(TAG, "SSLContext inizializzato con successo da TlsCertificateManager (M2 SAN & Local CA per " + ipForSan + ").");
                 return ctx;
             }
+        } catch (IllegalStateException failClosedEx) {
+            Log.e(TAG, "TLS fail-closed (nessun fallback keystore non verificato): " + failClosedEx.getMessage());
+            return null;
         } catch (Exception e) {
             Log.w(TAG, "TlsCertificateManager SSLContext notice: " + e.getMessage() + ". Tentativo fallback manuale.");
         }
@@ -920,15 +952,26 @@ public class RemoteServerService extends Service {
             cfg.put("kimi_region", adapter.getKimiRegion());
             cfg.put("cloud_context_consent", adapter.hasCloudContextConsent());
             cfg.put("budget_is_client_estimate", true);
-            boolean hasDeepSeek = !adapter.getApiKey(AiProviderAdapter.PROVIDER_DEEPSEEK).isEmpty();
-            boolean hasKimi = !adapter.getApiKey(AiProviderAdapter.PROVIDER_KIMI).isEmpty();
+            JSONObject ksHealth = adapter.getCredentialKeystoreHealth();
+            boolean aliasPresent = ksHealth.optBoolean("keystore_alias_present", false);
+            boolean hasDeepSeek = ksHealth.optBoolean("deepseek_decryptable", false);
+            boolean hasKimi = ksHealth.optBoolean("kimi_decryptable", false);
             cfg.put("has_deepseek_key", hasDeepSeek);
             cfg.put("masked_deepseek_key", hasDeepSeek ? "••••••••••••••••" : "");
             cfg.put("has_kimi_key", hasKimi);
             cfg.put("masked_kimi_key", hasKimi ? "••••••••••••••••" : "");
-            cfg.put("keystore_available", KeystoreSecurityHelper.isKeystoreAvailable());
-            cfg.put("keystore_hardware_backed", KeystoreSecurityHelper.isHardwareBacked());
-            cfg.put("keystore_security_details", KeystoreSecurityHelper.getKeySecurityDetails());
+            cfg.put("keystore_alias_present", aliasPresent);
+            cfg.put("keystore_available", aliasPresent);
+            cfg.put("keystore_hardware_backed", ksHealth.optBoolean("keystore_hardware_backed", false));
+            cfg.put("keystore_security_details", aliasPresent
+                    ? KeystoreSecurityHelper.getKeySecurityDetails()
+                    : "Alias AndroidKeyStore assente (nessuna chiave preesistente per questo UID)");
+            cfg.put("deepseek_ciphertext_present", ksHealth.optBoolean("deepseek_ciphertext_present", false));
+            cfg.put("deepseek_decryptable", ksHealth.optBoolean("deepseek_decryptable", false));
+            cfg.put("kimi_ciphertext_present", ksHealth.optBoolean("kimi_ciphertext_present", false));
+            cfg.put("kimi_decryptable", ksHealth.optBoolean("kimi_decryptable", false));
+            cfg.put("undecryptable_stored_credentials", ksHealth.optBoolean("undecryptable_stored_credentials", false));
+            cfg.put("all_stored_credentials_decryptable", ksHealth.optBoolean("all_stored_credentials_decryptable", true));
             cfg.put("budget", adapter.getBudgetSummary());
             cfg.put("preferences", mem.getAllPreferences());
             cfg.put("stats", mem.getAllStats());
