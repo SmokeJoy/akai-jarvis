@@ -118,7 +118,13 @@ public class RemoteServerService extends Service {
         securityManager = new SecurityManager(this);
         tvController = new TvController(this);
         final TlsCertificateManager tlsMgr = TlsCertificateManager.getInstance();
-        final TlsCertificateManager.TlsInfo tlsInfo = tlsMgr.getOrGenerateTlsInfo(this, getLocalIpAddress());
+        TlsCertificateManager.TlsInfo tlsInfoTmp = null;
+        try {
+            tlsInfoTmp = tlsMgr.getOrGenerateTlsInfo(this, getLocalIpAddress());
+        } catch (IllegalStateException tlsEx) {
+            Log.e(TAG, "Avvio TLS differito (fail-closed, nessun bind plaintext su 8443): " + tlsEx.getMessage());
+        }
+        final TlsCertificateManager.TlsInfo tlsInfo = tlsInfoTmp;
         final String caFp = (tlsInfo != null) ? tlsInfo.caFingerprintSha256 : null;
 
         restApiRouter = new RestApiRouter(
@@ -263,17 +269,31 @@ public class RemoteServerService extends Service {
 
         startServers();
 
-        // Monitor wake from TV standby / screen on/off to maintain socket health and telemetry
+        // Monitor wake from TV standby / screen on/off and system clock NTP sync to maintain socket & TLS health
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_USER_PRESENT);
+        filter.addAction(Intent.ACTION_TIME_CHANGED);
+        filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         screenWakeReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
                 String action = (intent != null) ? intent.getAction() : "";
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                     LocalDiagnosticsManager.getInstance(context).onScreenStateChanged(false);
+                } else if (Intent.ACTION_TIME_CHANGED.equals(action) || Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
+                    Log.i(TAG, "System time/timezone update received (" + action + "). Re-evaluating TLS renewal state...");
+                    TlsCertificateManager.getInstance().notifySystemTimeSynced();
+                    if (threadPool != null && !threadPool.isShutdown()) {
+                        threadPool.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                ensureServerRunning();
+                                reloadHttpsListener();
+                            }
+                        });
+                    }
                 } else {
                     LocalDiagnosticsManager.getInstance(context).onScreenStateChanged(true);
                     ensureServerRunning();
@@ -412,6 +432,9 @@ public class RemoteServerService extends Service {
                 Log.i(TAG, "SSLContext inizializzato con successo da TlsCertificateManager (M2 SAN & Local CA per " + ipForSan + ").");
                 return ctx;
             }
+        } catch (IllegalStateException failClosedEx) {
+            Log.e(TAG, "TLS fail-closed (nessun fallback keystore non verificato): " + failClosedEx.getMessage());
+            return null;
         } catch (Exception e) {
             Log.w(TAG, "TlsCertificateManager SSLContext notice: " + e.getMessage() + ". Tentativo fallback manuale.");
         }
